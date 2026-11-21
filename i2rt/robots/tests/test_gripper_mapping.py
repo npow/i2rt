@@ -1,11 +1,13 @@
 """Regression tests for calibrated linear-gripper coordinate frames."""
 
 import numpy as np
+import pytest
 
 from i2rt.robots.get_robot import (
     _calibrated_gripper_limits,
     _select_gripper_branch_turns,
     _startup_wrap_offsets,
+    _yam_left_base_wrap_offset,
 )
 from i2rt.robots.utils import JointMapper
 
@@ -29,6 +31,20 @@ def test_left_gripper_raw_endpoints_keep_policy_aperture_semantics() -> None:
 def test_startup_wrap_keeps_gripper_in_its_continuous_raw_frame() -> None:
     offsets = _startup_wrap_offsets([-3.4, 3.5, 6.325055], gripper_index=2)
     np.testing.assert_allclose(offsets, [-2 * np.pi, 2 * np.pi, 0.0])
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_left_base_startup_keeps_both_encoder_branches_near_positive_pi(direction: int) -> None:
+    limits = [-2.76799, 3.29159]
+    for position in (-3.1412, 2 * np.pi - 3.1412):
+        default_offset = _startup_wrap_offsets([position], gripper_index=None)[0]
+        offset = _yam_left_base_wrap_offset(position, limits, direction, default_offset)
+        assert position - offset * direction == pytest.approx(2 * np.pi - 3.1412)
+
+
+def test_left_base_wrap_does_not_accept_a_position_away_from_the_encoder_seam() -> None:
+    assert _yam_left_base_wrap_offset(-3.0, [-2.76799, 3.29159], 1, 0.0) == 0.0
+    assert _yam_left_base_wrap_offset(-3.1412, [-2.5, 3.0], 1, 0.0) == 0.0
 
 
 def test_gripper_startup_selects_the_calibrated_2pi_branch() -> None:

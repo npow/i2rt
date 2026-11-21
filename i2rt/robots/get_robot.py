@@ -36,6 +36,7 @@ _LEFT_LINEAR_4310_RAW_LIMITS = np.array([6.325055, 1.234264], dtype=float)
 # had these two values swapped.
 _RIGHT_LINEAR_4310_RAW_LIMITS = np.array([6.322004, 1.235790], dtype=float)
 _GRIPPER_BRANCH_TOLERANCE_RAD = 0.25
+_YAM_LEFT_BASE_WRAP_WINDOW_RAD = 0.01
 
 
 def _calibrated_gripper_limits(channel: str) -> Optional[np.ndarray]:
@@ -72,6 +73,21 @@ def _startup_wrap_offsets(
         elif position > np.pi:
             offsets[idx] = 2 * np.pi
     return offsets
+
+
+def _yam_left_base_wrap_offset(
+    position: float, limits: Sequence[float], motor_direction: float, default_offset: float
+) -> float:
+    """Resolve the encoder seam near the left base's positive travel limit."""
+    if abs(abs(position) - np.pi) > _YAM_LEFT_BASE_WRAP_WINDOW_RAD:
+        return default_offset
+    lower, upper = limits
+    if lower <= position <= upper:
+        return 0.0
+    # The offset is applied in motor coordinates, before the direction sign.
+    if lower <= position + 2 * np.pi <= upper:
+        return -2 * np.pi * motor_direction
+    return 0.0  # Leave the uncorrectable reading for the startup limit check.
 
 
 def _select_gripper_branch_turns(
@@ -373,6 +389,10 @@ def get_yam_robot(
     logging.info(f"current_pos: {positions}")
     gripper_index = n_arm_joints if with_gripper else None
     startup_offsets = _startup_wrap_offsets(positions, gripper_index=gripper_index)
+    if arm_type == ArmType.YAM and channel == "can_left":
+        startup_offsets[0] = _yam_left_base_wrap_offset(
+            positions[0], joint_limits[0], motor_chain.motor_direction[0], startup_offsets[0]
+        )
     for idx, offset in enumerate(startup_offsets):
         if offset < 0:
             logging.info(f"motor {idx} pos={positions[idx]:.3f}, offset -2π")

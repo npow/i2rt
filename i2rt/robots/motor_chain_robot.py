@@ -58,6 +58,16 @@ class JointCommands:
             kd=np.zeros(n_joints),
         )
 
+    def clone(self) -> "JointCommands":
+        return JointCommands(
+            torques=self.torques.copy(),
+            pos=self.pos.copy(),
+            vel=self.vel.copy(),
+            kp=self.kp.copy(),
+            kd=self.kd.copy(),
+            indices=None if self.indices is None else list(self.indices),
+        )
+
 
 class MotorChainRobot(Robot):
     """A generic Robot protocol."""
@@ -357,46 +367,49 @@ class MotorChainRobot(Robot):
     def update(self) -> None:
         """Update the robot.
 
-        Send Torques and update the joint state.
+        Send Torques and update the joint state without holding ``_state_lock`` across blocking CAN I/O.
         """
         with self._command_lock:
-            joint_commands = copy.deepcopy(self._commands)
+            joint_commands = self._commands.clone()
         with self._state_lock:
-            g = self._compute_gravity_compensation(self._joint_state)
-            friction_comp = (
-                self._coulomb_friction * np.sign(self._joint_state.vel) if self.use_coulomb_friction else 0.0
+            joint_state = self._joint_state
+
+        g = self._compute_gravity_compensation(joint_state)
+        friction_comp = (
+            self._coulomb_friction * np.sign(joint_state.vel)
+            if (self.use_coulomb_friction and joint_state is not None)
+            else 0.0
+        )
+        motor_torques = joint_commands.torques + g * self.gravity_comp_factor + friction_comp
+        motor_torques = np.clip(motor_torques, -self._clip_motor_torque, self._clip_motor_torque)
+
+        if self._gripper_index is not None:
+            if self._limit_gripper_force > 0 and joint_state is not None:
+                # Get current gripper state in raw robot joint pos space
+                gripper_state = {
+                    "target_qpos": joint_commands.pos[self._gripper_index],
+                    "current_qpos": self.remapper.to_robot_joint_pos_space(joint_state.pos)[
+                        self._gripper_index
+                    ],
+                    "current_qvel": joint_state.vel[self._gripper_index],
+                    "current_eff": joint_state.eff[self._gripper_index],
+                    "current_normalized_qpos": joint_state.pos[self._gripper_index],
+                    "target_normalized_qpos": self.remapper.to_command_joint_pos_space(joint_commands.pos)[
+                        self._gripper_index
+                    ],
+                    "last_command_qpos": self._last_gripper_command_qpos,
+                }
+
+                joint_commands.pos[self._gripper_index] = self._gripper_force_limiter.update(gripper_state)
+
+            # add final clip so the gripper won't be over-adjusted
+            joint_commands.pos[self._gripper_index] = np.clip(
+                joint_commands.pos[self._gripper_index],
+                min(self._gripper_limits),
+                max(self._gripper_limits),
             )
-            motor_torques = joint_commands.torques + g * self.gravity_comp_factor + friction_comp
-            motor_torques = np.clip(motor_torques, -self._clip_motor_torque, self._clip_motor_torque)
-            self._last_motor_torques = motor_torques.copy()
-
-            if self._gripper_index is not None:
-                if self._limit_gripper_force > 0 and self._joint_state is not None:
-                    # Get current gripper state in raw robot joint pos space
-                    gripper_state = {
-                        "target_qpos": joint_commands.pos[self._gripper_index],
-                        "current_qpos": self.remapper.to_robot_joint_pos_space(self._joint_state.pos)[
-                            self._gripper_index
-                        ],
-                        "current_qvel": self._joint_state.vel[self._gripper_index],
-                        "current_eff": self._joint_state.eff[self._gripper_index],
-                        "current_normalized_qpos": self._joint_state.pos[self._gripper_index],
-                        "target_normalized_qpos": self.remapper.to_command_joint_pos_space(joint_commands.pos)[
-                            self._gripper_index
-                        ],
-                        "last_command_qpos": self._last_gripper_command_qpos,
-                    }
-
-                    joint_commands.pos[self._gripper_index] = self._gripper_force_limiter.update(gripper_state)
-
-                # add final clip so the gripper won't be over-adjusted
-                joint_commands.pos[self._gripper_index] = np.clip(
-                    joint_commands.pos[self._gripper_index],
-                    min(self._gripper_limits),
-                    max(self._gripper_limits),
-                )
-                self._last_gripper_command_qpos = joint_commands.pos[self._gripper_index]
-            self._update_joint_state(motor_torques, joint_commands)
+            self._last_gripper_command_qpos = joint_commands.pos[self._gripper_index]
+        self._update_joint_state(motor_torques, joint_commands)
 
     def _update_joint_state(
         self,
@@ -424,7 +437,11 @@ class MotorChainRobot(Robot):
             kp=joint_commands.kp,
             kd=joint_commands.kd,
         )
-        self._joint_state = self._motor_state_to_joint_state(motor_state)
+        new_joint_state = self._motor_state_to_joint_state(motor_state)
+        torques_snapshot = motor_torques.copy()
+        with self._state_lock:
+            self._joint_state = new_joint_state
+            self._last_motor_torques = torques_snapshot
 
         # For SWE-454: keep monitoring qpos during runtime
         self._check_current_qpos_in_joint_limits()
@@ -438,21 +455,21 @@ class MotorChainRobot(Robot):
                 ee_pos = np.array([info.position for info in encoder_infos])
                 ee_vel = np.array([info.velocity for info in encoder_infos])
             elif self._gripper_index is not None:
-                ee_pos = self._joint_state.pos[self._gripper_index]
-                ee_vel = self._joint_state.vel[self._gripper_index]
-                ee_eff = self._joint_state.eff[self._gripper_index]
+                ee_pos = new_joint_state.pos[self._gripper_index]
+                ee_vel = new_joint_state.vel[self._gripper_index]
+                ee_eff = new_joint_state.eff[self._gripper_index]
 
             if self._gripper_index is None:
-                pos = self._joint_state.pos
-                vel = self._joint_state.vel
-                eff = self._joint_state.eff
+                pos = new_joint_state.pos
+                vel = new_joint_state.vel
+                eff = new_joint_state.eff
             else:
-                pos = self._joint_state.pos[: self._gripper_index]
-                vel = self._joint_state.vel[: self._gripper_index]
-                eff = self._joint_state.eff[: self._gripper_index]
+                pos = new_joint_state.pos[: self._gripper_index]
+                vel = new_joint_state.vel[: self._gripper_index]
+                eff = new_joint_state.eff[: self._gripper_index]
 
             self._joint_state_saver.add(
-                timestamp=self._joint_state.timestamp,
+                timestamp=new_joint_state.timestamp,
                 pos=pos,
                 vel=vel,
                 eff=eff,
@@ -492,18 +509,21 @@ class MotorChainRobot(Robot):
     def _compute_gravity_compensation(self, joint_state: Optional[Dict[str, np.ndarray]]) -> np.ndarray:
         if joint_state is None or not self.use_gravity_comp:
             return np.zeros(len(self.motor_chain))
-        elif self.use_gravity_comp:
-            q = joint_state.pos[: self._gripper_index] if self._gripper_index is not None else joint_state.pos
-            t = self.kdl.compute_inverse_dynamics(q, np.zeros(q.shape), np.zeros(q.shape))
-            # print gravity torque to 2f
-            if np.max(np.abs(t)) > 25.0:
-                print([f"{s:.2f}" for s in t])
-                raise RuntimeError(f"{self}: too large torques")
-            if self._gripper_index is None:
-                return self.kdl.compute_inverse_dynamics(q, np.zeros(q.shape), np.zeros(q.shape))
-            else:
-                t = self.kdl.compute_inverse_dynamics(q, np.zeros(q.shape), np.zeros(q.shape))
-                return np.append(t, 0.0)
+        q = joint_state.pos[: self._gripper_index] if self._gripper_index is not None else joint_state.pos
+        zeros = getattr(self, "_kdl_zeros", None)
+        if zeros is None or zeros.shape != q.shape:
+            zeros = np.zeros(q.shape, dtype=q.dtype)
+            self._kdl_zeros = zeros
+        t = self.kdl.compute_inverse_dynamics(q, zeros, zeros)
+        if np.max(np.abs(t)) > 25.0:
+            print([f"{s:.2f}" for s in t])
+            raise RuntimeError(f"{self}: too large torques")
+        if self._gripper_index is None:
+            return t.copy()
+        out = np.empty(len(t) + 1, dtype=t.dtype)
+        out[:-1] = t
+        out[-1] = 0.0
+        return out
 
     # ----------------- Server Functions ----------------- #
 
@@ -568,10 +588,10 @@ class MotorChainRobot(Robot):
         """
         pos = self._clip_robot_joint_pos_command(joint_state["pos"])
         vel = joint_state["vel"]
-        self._commands = JointCommands.init_all_zero(len(self.motor_chain))
         kp = joint_state.get("kp", self._kp)
         kd = joint_state.get("kd", self._kd)
         with self._command_lock:
+            self._commands = JointCommands.init_all_zero(len(self.motor_chain))
             self._commands.pos = self.remapper.to_robot_joint_pos_space(pos)
             self._commands.vel = self.remapper.to_robot_joint_vel_space(vel)
             self._commands.kp = kp
